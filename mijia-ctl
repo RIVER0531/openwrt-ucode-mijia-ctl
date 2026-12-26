@@ -1,0 +1,547 @@
+#!/usr/bin/ucode
+// mijia-ctl: zero-dependency Xiaomi MIoT cloud CLI for OpenWrt (ucode + curl)
+// Protocol follows Squachen/micloud, PiotrMachowski/Xiaomi-cloud-tokens-extractor
+// and Do1e/mijia-api. Crypto: signed_nonce = b64(sha256(b64decode(ssecurity)+b64decode(nonce))),
+// RC4-drop1024, rc4_hash__/signature = b64(sha1(METHOD&path&k=v...&signed_nonce)).
+
+import * as digest from "digest";
+import * as fs from "fs";
+
+const AUTH_PATH = "/root/.mijia-auth.json";
+const API_BASE = "https://api.io.mi.com/app";
+
+function die(msg, code) {
+	warn("mijia-ctl: " + msg + "\n");
+	exit(code ?? 1);
+}
+
+function b64(s) { return b64enc(s); }
+function unb64(s) { return b64dec(s); }
+
+function sha256_raw(s) { return hexdec(digest.sha256(s)); }
+function sha1_b64(s) { return b64enc(hexdec(digest.sha1(s))); }
+
+function signed_nonce(ssecurity, nonce) {
+	return b64(sha256_raw(unb64(ssecurity) + unb64(nonce)));
+}
+
+function rc4(key, data, drop) {
+	let S = [];
+	for (let i = 0; i < 256; i++) S[i] = i;
+	let j = 0;
+	let klen = length(key);
+	if (klen == 0) die("empty RC4 key");
+	for (let i = 0; i < 256; i++) {
+		j = (j + S[i] + ord(key, i % klen)) & 255;
+		let t = S[i]; S[i] = S[j]; S[j] = t;
+	}
+	let i = 0;
+	j = 0;
+	let out = "";
+	let total = drop + length(data);
+	let di = 0;
+	for (let n = 0; n < total; n++) {
+		i = (i + 1) & 255;
+		j = (j + S[i]) & 255;
+		let t = S[i]; S[i] = S[j]; S[j] = t;
+		let k = S[(S[i] + S[j]) & 255];
+		if (n >= drop)
+			out += chr(ord(data, di++) ^ k);
+	}
+	return out;
+}
+
+function rc4_encrypt_b64(signed, payload) {
+	return b64(rc4(unb64(signed), payload, 1024));
+}
+
+function rc4_decrypt_b64(signed, payload_b64) {
+	return rc4(unb64(signed), unb64(payload_b64), 1024);
+}
+
+function signature_path(uri) {
+	// uri is the path after /app, e.g. /miotspec/prop/get
+	return uri;
+}
+
+function enc_signature(uri, method, signed, params_ordered) {
+	let parts = [ method, signature_path(uri) ];
+	for (let kv in params_ordered)
+		push(parts, kv[0] + "=" + kv[1]);
+	push(parts, signed);
+	return sha1_b64(join("&", parts));
+}
+
+// params_ordered is array of [key, plaintext]
+function generate_enc_params(uri, method, signed, nonce, ssecurity, params_ordered) {
+	let plain = [];
+	for (let kv in params_ordered)
+		push(plain, [ kv[0], kv[1] ]);
+	let rc4_hash = enc_signature(uri, method, signed, plain);
+	push(plain, [ "rc4_hash__", rc4_hash ]);
+
+	let enc = [];
+	for (let kv in plain)
+		push(enc, [ kv[0], rc4_encrypt_b64(signed, kv[1]) ]);
+
+	let sig = enc_signature(uri, method, signed, enc);
+	push(enc, [ "signature", sig ]);
+	push(enc, [ "ssecurity", ssecurity ]);
+	push(enc, [ "_nonce", nonce ]);
+	return enc;
+}
+
+function gen_nonce() {
+	let rnd = fs.readfile("/dev/urandom", 8);
+	if (rnd == null || length(rnd) != 8) die("cannot read /dev/urandom");
+	let minutes = int(time() / 60);
+	let mb = "";
+	let tmp = minutes;
+	let bytes = [];
+	if (tmp == 0) bytes = [ 0 ];
+	while (tmp > 0) {
+		unshift(bytes, tmp & 255);
+		tmp = tmp >> 8;
+	}
+	for (let b in bytes) mb += chr(b);
+	return b64(rnd + mb);
+}
+
+function shquote(s) {
+	return "'" + replace(s, /'/g, "'\\''") + "'";
+}
+
+function curl_config_escape(s) {
+	s = replace(s, /\\/g, "\\\\");
+	s = replace(s, /"/g, "\\\"");
+	return s;
+}
+
+function load_auth() {
+	let raw = fs.readfile(AUTH_PATH);
+	if (raw == null) die("missing " + AUTH_PATH + " (scan QR login first)");
+	let auth = json(raw);
+	if (type(auth) != "object") die("invalid auth json");
+	for (let k in [ "userId", "serviceToken", "ssecurity" ]) {
+		if (!auth[k]) die("auth json missing " + k);
+	}
+	return auth;
+}
+
+function maybe_gunzip(data) {
+	if (!(length(data) >= 2 && ord(data, 0) == 0x1f && ord(data, 1) == 0x8b))
+		return data;
+	let path = "/tmp/mijia-resp-" + time() + "-" + length(data) + ".gz";
+	fs.writefile(path, data);
+	let p = fs.popen("gzip -dc " + shquote(path), "r");
+	let out = p.read("all");
+	p.close();
+	fs.unlink(path);
+	return out;
+}
+
+function compact_json(v) {
+	let t = type(v);
+	if (v == null) return "null";
+	if (t == "bool") return v ? "true" : "false";
+	if (t == "int" || t == "double") return sprintf("%s", v);
+	if (t == "string") return sprintf("%J", v);
+	if (t == "array") {
+		let parts = [];
+		for (let x in v) push(parts, compact_json(x));
+		return "[" + join(",", parts) + "]";
+	}
+	if (t == "object") {
+		let parts = [];
+		for (let k in v)
+			push(parts, sprintf("%J", k) + ":" + compact_json(v[k]));
+		return "{" + join(",", parts) + "}";
+	}
+	return sprintf("%J", v);
+}
+
+function api_request(uri, data_obj) {
+	let auth = load_auth();
+	let data_json = sprintf("%J", data_obj);
+	// sprintf %J adds spaces; compact by re-encoding via json roundtrip is fine for API.
+	// Prefer compact JSON without spaces.
+	data_json = compact_json(data_obj);
+
+	let nonce = gen_nonce();
+	let signed = signed_nonce(auth.ssecurity, nonce);
+	let fields = generate_enc_params(uri, "POST", signed, nonce, auth.ssecurity, [[ "data", data_json ]]);
+
+	let ua = auth.ua ?? "Android-7.1.1-1.0.0-ONEPLUS A3010-136-ABCDEF APP/xiaomi.smarthome APPV/62830";
+	let cookie = "userId=" + auth.userId +
+		"; serviceToken=" + auth.serviceToken +
+		"; yetAnotherServiceToken=" + auth.serviceToken;
+	if (auth.cUserId)
+		cookie += "; cUserId=" + auth.cUserId;
+
+	let cfg = "";
+	cfg += "url = \"" + curl_config_escape(API_BASE + uri) + "\"\n";
+	cfg += "request = \"POST\"\n";
+	cfg += "silent\n";
+	cfg += "show-error\n";
+	cfg += "max-time = 30\n";
+	cfg += "user-agent = \"" + curl_config_escape(ua) + "\"\n";
+	cfg += "header = \"Accept-Encoding: identity\"\n";
+	cfg += "header = \"Content-Type: application/x-www-form-urlencoded\"\n";
+	cfg += "header = \"x-xiaomi-protocal-flag-cli: PROTOCAL-HTTP2\"\n";
+	cfg += "header = \"MIOT-ENCRYPT-ALGORITHM: ENCRYPT-RC4\"\n";
+	cfg += "cookie = \"" + curl_config_escape(cookie) + "\"\n";
+	for (let kv in fields)
+		cfg += "data-urlencode = \"" + curl_config_escape(kv[0] + "=" + kv[1]) + "\"\n";
+
+	let cfgpath = "/tmp/mijia-curl-" + time() + ".cfg";
+	fs.writefile(cfgpath, cfg);
+	fs.chmod(cfgpath, 0x180); // 0600
+	let outpath = cfgpath + ".out";
+	let p = fs.popen("curl -K " + shquote(cfgpath) + " -o " + shquote(outpath) + " -w '%{http_code}'", "r");
+	let code = trim(p.read("all") ?? "");
+	let pst = p.close();
+	fs.unlink(cfgpath);
+	let body = fs.readfile(outpath);
+	fs.unlink(outpath);
+	if (body == null) die("curl produced no response (http " + code + ")");
+
+	let text = trim(body);
+	let parsed = null;
+	if (substr(text, 0, 1) == "{") {
+		parsed = json(text);
+	} else {
+		let dec = rc4_decrypt_b64(signed, text);
+		dec = maybe_gunzip(dec);
+		parsed = json(dec);
+	}
+	if (parsed == null) die("cannot decode API response (http " + code + ")");
+	parsed._http = code;
+	return parsed;
+}
+
+function print_json(v) {
+	printf("%s\n", compact_json(v));
+}
+
+function parse_value(s) {
+	if (s == "true") return true;
+	if (s == "false") return false;
+	if (s == "null") return null;
+	if (match(s, /^-?[0-9]+$/)) return int(s);
+	if (match(s, /^-?[0-9]+\.[0-9]+$/)) return +s;
+	if (substr(s, 0, 1) == "[" || substr(s, 0, 1) == "{") {
+		let j = json(s);
+		if (j != null) return j;
+	}
+	return s;
+}
+
+function result_or_die(resp) {
+	if (resp.code != null && resp.code != 0) {
+		print_json({ code: resp.code, message: resp.message ?? resp.desc ?? "", result: resp.result });
+		exit(2);
+	}
+	return resp;
+}
+
+function homes() {
+	let resp = result_or_die(api_request("/v2/homeroom/gethome_merged", {
+		fg: true, fetch_share: true, fetch_share_dev: true, fetch_cariot: true, limit: 300, app_ver: 7, plat_form: 0
+	}));
+	let list = resp.result?.homelist ?? [];
+	return list;
+}
+
+function cmd_list() {
+	let hs = homes();
+	let rows = [];
+	let seen = {};
+	for (let h in hs) {
+		let hid = h.id;
+		let owner = h.uid;
+		let start = "";
+		let more = true;
+		let guard = 0;
+		while (more && guard < 20) {
+			guard++;
+			let resp = result_or_die(api_request("/v2/home/home_device_list", {
+				home_owner: owner,
+				home_id: int(hid),
+				limit: 200,
+				start_did: start,
+				get_split_device: true,
+				support_smart_home: true,
+				get_cariot_device: true,
+				get_third_device: true
+			}));
+			let info = resp.result?.device_info ?? [];
+			for (let d in info) {
+				let did = "" + d.did;
+				if (seen[did]) continue;
+				seen[did] = true;
+				push(rows, {
+					did: did,
+					name: d.name ?? "",
+					model: d.model ?? "",
+					isOnline: d.isOnline ?? d.is_online ?? null,
+					localip: d.localip ?? d.local_ip ?? "",
+					home_id: "" + hid
+				});
+			}
+			start = resp.result?.max_did ?? "";
+			more = (resp.result?.has_more == true) && start != "";
+		}
+	}
+	// shared devices
+	let sh = api_request("/v2/home/device_list_page", {
+		ssid: "<unknown ssid>",
+		bssid: "02:00:00:00:00:00",
+		getVirtualModel: true,
+		getHuamiDevices: 1,
+		get_split_device: true,
+		support_smart_home: true,
+		get_cariot_device: true,
+		get_third_device: true,
+		get_phone_device: true,
+		get_miwear_device: true
+	});
+	if (sh.code == 0) {
+		for (let d in (sh.result?.list ?? [])) {
+			let did = "" + d.did;
+			if (seen[did]) continue;
+			seen[did] = true;
+			push(rows, {
+				did: did,
+				name: d.name ?? "",
+				model: d.model ?? "",
+				isOnline: d.isOnline ?? null,
+				localip: d.localip ?? "",
+				home_id: "shared"
+			});
+		}
+	}
+	printf("%-16s %-22s %-28s %-8s %-16s %s\n", "DID", "NAME", "MODEL", "ONLINE", "LOCALIP", "HOME");
+	for (let r in rows)
+		printf("%-16s %-22s %-28s %-8s %-16s %s\n", r.did, r.name, r.model, "" + r.isOnline, r.localip, r.home_id);
+	if (length(rows) == 0)
+		printf("(no devices)\n");
+}
+
+function cmd_get(did, siid, piid) {
+	let resp = result_or_die(api_request("/miotspec/prop/get", {
+		params: [{ did: "" + did, siid: int(siid), piid: int(piid) }],
+		datasource: 1
+	}));
+	print_json(resp.result ?? resp);
+}
+
+function cmd_set(did, siid, piid, value) {
+	let resp = result_or_die(api_request("/miotspec/prop/set", {
+		params: [{ did: "" + did, siid: int(siid), piid: int(piid), value: parse_value(value) }]
+	}));
+	print_json(resp.result ?? resp);
+}
+
+function cmd_action(did, siid, aiid, in_json) {
+	let param = { did: "" + did, siid: int(siid), aiid: int(aiid) };
+	if (in_json != null && in_json != "") {
+		let arr = json(in_json);
+		if (type(arr) != "array") die("in_json_array must be a JSON array");
+		param["in"] = arr;
+	} else {
+		param["in"] = [];
+	}
+	let resp = result_or_die(api_request("/miotspec/action", { params: param }));
+	print_json(resp.result ?? resp);
+}
+
+function cmd_rpc(did, method, params_json) {
+	if (!match(did, /^[A-Za-z0-9_.:-]+$/)) die("invalid did");
+	let params = [];
+	if (params_json != null && params_json != "") {
+		params = json(params_json);
+		if (params == null) die("params_json is not valid JSON");
+	}
+	let resp = result_or_die(api_request("/home/rpc/" + did, {
+		id: 1,
+		method: method,
+		params: params
+	}));
+	print_json(resp.result ?? resp);
+}
+
+function cmd_scenes(home_id) {
+	let hs = homes();
+	let out = [];
+	for (let h in hs) {
+		if (home_id != null && home_id != "" && ("" + h.id) != ("" + home_id)) continue;
+		let resp = api_request("/appgateway/miot/appsceneservice/AppSceneService/GetSimpleSceneList", {
+			app_version: 12,
+			get_type: 2,
+			home_id: "" + h.id,
+			owner_uid: h.uid
+		});
+		if (resp.code != null && resp.code != 0) {
+			push(out, { home_id: "" + h.id, error: resp.code, message: resp.message ?? "" });
+			continue;
+		}
+		for (let sc in (resp.result?.manual_scene_info_list ?? [])) {
+			push(out, {
+				scene_id: "" + (sc.scene_id ?? ""),
+				name: sc.name ?? "",
+				home_id: "" + h.id,
+				owner_uid: h.uid
+			});
+		}
+	}
+	print_json(out);
+}
+
+function cmd_run_scene(scene_id, home_id) {
+	let hs = homes();
+	let target = null;
+	if (home_id != null && home_id != "") {
+		for (let h in hs) if (("" + h.id) == ("" + home_id)) target = h;
+	} else {
+		for (let h in hs) {
+			let resp = api_request("/appgateway/miot/appsceneservice/AppSceneService/GetSimpleSceneList", {
+				app_version: 12, get_type: 2, home_id: "" + h.id, owner_uid: h.uid
+			});
+			for (let sc in (resp.result?.manual_scene_info_list ?? [])) {
+				if (("" + sc.scene_id) == ("" + scene_id)) { target = h; break; }
+			}
+			if (target) break;
+		}
+	}
+	if (!target) die("scene not found; pass home_id as second argument if needed");
+	let resp = result_or_die(api_request("/appgateway/miot/appsceneservice/AppSceneService/NewRunScene", {
+		scene_id: "" + scene_id,
+		scene_type: 2,
+		phone_id: "null",
+		home_id: "" + target.id,
+		owner_uid: target.uid
+	}));
+	print_json(resp.result ?? resp);
+}
+
+function curl_get(url, outpath) {
+	let p = fs.popen("curl -fsSL --max-time 40 -o " + shquote(outpath) + " " + shquote(url), "r");
+	p.read("all");
+	let st = p.close();
+	return st;
+}
+
+function cmd_spec(model) {
+	let idx = "/tmp/mijia-instances.json";
+	curl_get("https://miot-spec.org/miot-spec-v2/instances?status=released", idx);
+	let raw = fs.readfile(idx);
+	fs.unlink(idx);
+	if (raw == null) die("failed to download miot spec instances");
+	let data = json(raw);
+	let found = null;
+	for (let it in (data.instances ?? [])) {
+		if (it.model == model) found = it;
+	}
+	if (!found) die("model not found in miot-spec instances: " + model);
+	let specpath = "/tmp/mijia-spec.json";
+	curl_get("https://miot-spec.org/miot-spec-v2/instance?type=" + found.type, specpath);
+	let specraw = fs.readfile(specpath);
+	fs.unlink(specpath);
+	let spec = json(specraw);
+	printf("model %s\ntype %s\n", model, found.type);
+	for (let svc in (spec.services ?? [])) {
+		printf("service siid=%d %s\n", svc.iid, svc.type ?? "");
+		for (let p in (svc.properties ?? []))
+			printf("  prop piid=%d %s format=%s access=%s\n", p.iid, p.type ?? "", p.format ?? "", join(",", p.access ?? []));
+		for (let a in (svc.actions ?? []))
+			printf("  action aiid=%d %s\n", a.iid, a.type ?? "");
+	}
+}
+
+function cmd_selftest() {
+	let fails = 0;
+	function check(name, got, exp) {
+		if (got == exp) printf("PASS %s\n", name);
+		else { printf("FAIL %s\n", name); fails++; }
+	}
+	check("sha256-abc", digest.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+	check("sha1-abc", digest.sha1("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+	check("b64-abc", b64("abc"), "YWJj");
+	check("b64-bin", b64(hexdec("00ff1080")), "AP8QgA==");
+	check("b64dec", hexenc(unb64("AP8QgA==")), "00ff1080");
+
+	// Fixed vectors filled after Python reference generation if placeholders remain.
+	let ssecurity = "AAAAAAAAAAAAAAAAAAAAAA=="; // 16 zero bytes
+	let nonce = "AQIDBAUGBwgJCgsMAAAA"; // placeholder replaced below if needed
+	check("signed_nonce", signed_nonce(ssecurity, nonce), "EaLisBGNLK8bE6eIAlGe3OVmEnrOF1bHtY4Wce3jVUQ=");
+	let sn = signed_nonce(ssecurity, nonce);
+	let enc = rc4_encrypt_b64(sn, "{\"hello\":\"mijia\"}");
+	check("rc4-drop1024", enc, "JLD2YoE/eFecsvNDncc0f/U=");
+	let dec = rc4_decrypt_b64(sn, enc);
+	check("rc4-roundtrip", dec, "{\"hello\":\"mijia\"}");
+
+	let fields = generate_enc_params("/miotspec/prop/get", "POST", sn, nonce, ssecurity, [[ "data", "{\"params\":[{\"did\":\"123456789\",\"siid\":2,\"piid\":1}],\"datasource\":1}" ]]);
+	let got = {};
+	for (let kv in fields) got[kv[0]] = kv[1];
+	check("enc-data", got.data, "JLDuZp8yegaEqsVR1co8OaqO3zCub9NOeM+LufBErem3RH/Y7yCJadwXsuB7oTdtuOuu+ustNK4rOKHLBgHtQRA=");
+	check("enc-rc4_hash", got.rc4_hash__, "OMvGaJkCX0KRx9Rtts8tHuTCp3bSL4s0JouLvQ==");
+	check("signature", got.signature, "Rg2MFBq33XyrL17jmbAcpBLUDso=");
+	check("nonce-echo", got._nonce, nonce);
+
+	if (fails == 0) printf("SELFTEST PASS\n");
+	else printf("SELFTEST FAIL %d\n", fails);
+	exit(fails == 0 ? 0 : 1);
+}
+
+function cmd_vectors() {
+	let ssecurity = "AAAAAAAAAAAAAAAAAAAAAA==";
+	let nonce = "AQIDBAUGBwgJCgsMAAAA";
+	let sn = signed_nonce(ssecurity, nonce);
+	let payload = "{\"hello\":\"mijia\"}";
+	let enc = rc4_encrypt_b64(sn, payload);
+	let data_plain = "{\"params\":[{\"did\":\"123456789\",\"siid\":2,\"piid\":1}],\"datasource\":1}";
+	let fields = generate_enc_params("/miotspec/prop/get", "POST", sn, nonce, ssecurity, [[ "data", data_plain ]]);
+	printf("signed_nonce=%s\n", sn);
+	printf("rc4=%s\n", enc);
+	for (let kv in fields)
+		printf("%s=%s\n", kv[0], kv[1]);
+}
+
+function help() {
+	print("mijia-ctl — Xiaomi MIoT cloud CLI (ucode + curl)\n");
+	print("  selftest\n");
+	print("  list\n");
+	print("  get <did> <siid> <piid>\n");
+	print("  set <did> <siid> <piid> <value>\n");
+	print("  action <did> <siid> <aiid> [in_json_array]\n");
+	print("  rpc <did> <method> [params_json]\n");
+	print("  scenes [home_id]\n");
+	print("  run-scene <scene_id> [home_id]\n");
+	print("  spec <model>\n");
+	print("  help\n");
+}
+
+let cmd = ARGV[0] ?? "help";
+if (cmd == "selftest") cmd_selftest();
+else if (cmd == "vectors") cmd_vectors();
+else if (cmd == "list") cmd_list();
+else if (cmd == "get") {
+	if (length(ARGV) < 4) die("usage: get <did> <siid> <piid>");
+	cmd_get(ARGV[1], ARGV[2], ARGV[3]);
+} else if (cmd == "set") {
+	if (length(ARGV) < 5) die("usage: set <did> <siid> <piid> <value>");
+	cmd_set(ARGV[1], ARGV[2], ARGV[3], ARGV[4]);
+} else if (cmd == "action") {
+	if (length(ARGV) < 4) die("usage: action <did> <siid> <aiid> [in_json_array]");
+	cmd_action(ARGV[1], ARGV[2], ARGV[3], ARGV[4]);
+} else if (cmd == "rpc") {
+	if (length(ARGV) < 3) die("usage: rpc <did> <method> [params_json]");
+	cmd_rpc(ARGV[1], ARGV[2], ARGV[3]);
+} else if (cmd == "scenes") cmd_scenes(ARGV[1]);
+else if (cmd == "run-scene") {
+	if (length(ARGV) < 2) die("usage: run-scene <scene_id> [home_id]");
+	cmd_run_scene(ARGV[1], ARGV[2]);
+} else if (cmd == "spec") {
+	if (length(ARGV) < 2) die("usage: spec <model>");
+	cmd_spec(ARGV[1]);
+} else help();

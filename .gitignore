@@ -1,0 +1,15 @@
+# Mi Home credentials — never commit
+*.json
+.mijia-auth.json
+mijia-auth.json
+
+# QR login image
+mijia-qr.png
+*.png
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
